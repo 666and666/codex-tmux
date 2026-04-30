@@ -1,0 +1,533 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# tmux-manager: WSL + tmux + Codex 高级自动化管理工具
+# Version: 2.0.0
+#
+# 推荐安装路径：
+#   mkdir -p ~/.local/bin
+#   nano ~/.local/bin/tmux-manager
+#   chmod +x ~/.local/bin/tmux-manager
+#
+# 手动运行：
+#   tmux-manager
+#
+# 配置 WSL 自动启动：
+#   grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+#   grep -qxF 'if [[ -z "$TMUX" && -t 1 ]]; then tmux-manager; fi' ~/.bashrc || echo 'if [[ -z "$TMUX" && -t 1 ]]; then tmux-manager; fi' >> ~/.bashrc
+#
+# 取消自动启动：
+#   nano ~/.bashrc
+#   删除：if [[ -z "$TMUX" && -t 1 ]]; then tmux-manager; fi
+
+VERSION="2.0.0"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+DEFAULT_SESSION="codex"
+BASE_LOG_DIR="$HOME/tmux-logs"
+mkdir -p "$BASE_LOG_DIR"
+
+pause() {
+  echo
+  read -rp "按回车继续..." _
+}
+
+safe_name() {
+  echo "$1" | tr '/ ' '__'
+}
+
+session_log_dir() {
+  local name
+  name="$(safe_name "$1")"
+  echo "$BASE_LOG_DIR/$name"
+}
+
+normalize_path() {
+  local input="$1"
+
+  # 支持把 Windows 的 WSL 路径转换成 Linux 路径：
+  # \\wsl.localhost\Ubuntu-20.04\home\jason\xxx -> /home/jason/xxx
+  if [[ "$input" == \\wsl.localhost\\* || "$input" == \\wsl$\\* ]]; then
+    input="${input//\\//}"
+    input="/${input#//wsl.localhost/*/}"
+    input="/${input#//wsl$/*/}"
+  fi
+
+  # 支持 Windows 盘符路径：D:\project -> /mnt/d/project
+  if [[ "$input" =~ ^[A-Za-z]:\\ ]]; then
+    local drive
+    drive="$(echo "${input:0:1}" | tr 'A-Z' 'a-z')"
+    input="/mnt/$drive/${input:3}"
+    input="${input//\\//}"
+  fi
+
+  echo "$input"
+}
+
+check_tmux() {
+  if ! command -v tmux >/dev/null 2>&1; then
+    echo "tmux 未安装。"
+    read -rp "是否现在安装？[y/N]: " answer
+    case "$answer" in
+      y|Y)
+        sudo apt update
+        sudo apt install -y tmux
+        ;;
+      *)
+        echo "已取消。请先安装 tmux：sudo apt install tmux"
+        exit 1
+        ;;
+    esac
+  fi
+}
+
+check_codex() {
+  if ! command -v codex >/dev/null 2>&1; then
+    echo "未检测到 codex 命令。"
+    echo "你仍然可以创建 tmux 工作区，但 Codex 窗口不会自动启动成功。"
+    echo "请确认 Codex CLI 已安装并在 PATH 中。"
+    pause
+  fi
+}
+
+ensure_tmux_conf() {
+  touch "$HOME/.tmux.conf"
+  if ! grep -q '^set -g mouse on' "$HOME/.tmux.conf"; then
+    echo 'set -g mouse on' >> "$HOME/.tmux.conf"
+  fi
+  tmux set-option -g mouse on 2>/dev/null || true
+}
+
+list_sessions() {
+  echo
+  echo "当前 tmux 会话："
+  if ! tmux ls 2>/dev/null; then
+    echo "暂无 tmux 会话。"
+  fi
+  echo
+  echo "日志根目录：$BASE_LOG_DIR"
+}
+
+choose_session() {
+  mapfile -t sessions < <(tmux list-sessions -F '#S' 2>/dev/null || true)
+
+  if [ "${#sessions[@]}" -eq 0 ]; then
+    echo "暂无可选会话。"
+    return 1
+  fi
+
+  echo
+  echo "请选择会话："
+  local i=1
+  for s in "${sessions[@]}"; do
+    echo "  $i) $s"
+    i=$((i + 1))
+  done
+
+  echo
+  read -rp "输入序号: " choice
+
+  if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+    echo "输入无效。"
+    return 1
+  fi
+
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#sessions[@]}" ]; then
+    echo "序号不存在。"
+    return 1
+  fi
+
+  SELECTED_SESSION="${sessions[$((choice - 1))]}"
+  return 0
+}
+
+attach_or_switch() {
+  local name="$1"
+  if [ -n "${TMUX:-}" ]; then
+    tmux switch-client -t "$name"
+  else
+    tmux attach -t "$name"
+  fi
+}
+
+attach_session() {
+  if choose_session; then
+    attach_or_switch "$SELECTED_SESSION"
+  else
+    pause
+  fi
+}
+
+ask_project_dir() {
+  local default_dir="$1"
+  read -rp "请输入项目目录 [默认: $default_dir]: " project_dir
+  project_dir="${project_dir:-$default_dir}"
+  project_dir="$(normalize_path "$project_dir")"
+
+  if [ ! -d "$project_dir" ]; then
+    echo "目录不存在：$project_dir"
+    echo
+    echo "提示：WSL 内应使用 Linux 路径，例如："
+    echo "  /home/jason/camera_ws/src"
+    echo "不要使用："
+    echo "  \\wsl.localhost\Ubuntu-20.04\home\jason\camera_ws\src"
+    return 1
+  fi
+
+  PROJECT_DIR="$project_dir"
+  return 0
+}
+
+create_simple_session() {
+  read -rp "请输入会话名 [默认: $DEFAULT_SESSION]: " name
+  name="${name:-$DEFAULT_SESSION}"
+
+  if ! ask_project_dir "$HOME"; then
+    pause
+    return
+  fi
+
+  if tmux has-session -t "$name" 2>/dev/null; then
+    echo "会话已存在：$name"
+    read -rp "是否直接进入？[Y/n]: " answer
+    case "$answer" in
+      n|N) return ;;
+      *) attach_or_switch "$name" ;;
+    esac
+    return
+  fi
+
+  local log_dir
+  log_dir="$(session_log_dir "$name")"
+  mkdir -p "$log_dir"
+
+  tmux new-session -d -s "$name" -n "main" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:main" "echo '会话：$name'; echo '项目目录：$PROJECT_DIR'; echo '日志目录：$log_dir'; bash" C-m
+  ensure_tmux_conf
+  attach_or_switch "$name"
+}
+
+write_tmux_command_file() {
+  local session_name="$1"
+  local log_dir="$2"
+  local output_file="$3"
+
+  cat > "$output_file" <<EOF
+# tmux 指令速查
+# 会话名：$session_name
+# 日志目录：$log_dir
+
+## 编辑本工具脚本
+nano ~/.local/bin/tmux-manager
+chmod +x ~/.local/bin/tmux-manager
+
+## 重启本工具
+exec ~/.local/bin/tmux-manager
+
+## 常用快捷键
+Ctrl + B, D       分离当前会话，不关闭任务
+Ctrl + B, C       新建窗口
+Ctrl + B, N       下一个窗口
+Ctrl + B, P       上一个窗口
+Ctrl + B, 0-9     切换到指定窗口
+Ctrl + B, %       左右分屏
+Ctrl + B, "       上下分屏
+Ctrl + B, 方向键  切换面板
+Ctrl + B, S       在 tmux 内选择会话
+Ctrl + B, [       查看历史输出 / 复制模式
+Ctrl + B, ?       查看全部快捷键
+
+## 当前会话常用命令
+tmux ls
+tmux attach -t $session_name
+tmux switch-client -t $session_name
+tmux rename-session -t $session_name 新名字
+tmux kill-session -t $session_name
+
+## 日志保存示例
+
+# Codex CLI 要求 stdout 是终端，不建议 codex | tee
+# 正确方式：用 script 记录完整终端
+script -q -a $log_dir/codex.log -c codex
+
+# 普通命令可以用 tee 保存输出
+npm run dev 2>&1 | tee -a $log_dir/server.log
+python app.py 2>&1 | tee -a $log_dir/python.log
+
+# 查看日志
+tail -f $log_dir/codex.log
+ls -lah $log_dir
+
+## 注意
+- 关闭终端不会清除 tmux 会话
+- 重启电脑 / wsl --shutdown 会清除 tmux 会话
+- Codex 建议用 script 保存日志
+- 普通命令可以用 tee 保存输出
+EOF
+}
+
+create_codex_workspace() {
+  check_codex
+
+  read -rp "请输入会话名 [默认: codex]: " name
+  name="${name:-codex}"
+
+  if ! ask_project_dir "$HOME"; then
+    pause
+    return
+  fi
+
+  if tmux has-session -t "$name" 2>/dev/null; then
+    echo "会话已存在：$name"
+    read -rp "是否直接进入？[Y/n]: " answer
+    case "$answer" in
+      n|N) return ;;
+      *) attach_or_switch "$name" ;;
+    esac
+    return
+  fi
+
+  local log_dir chat_log shell_log command_file
+  log_dir="$(session_log_dir "$name")"
+  mkdir -p "$log_dir"
+  chat_log="$log_dir/codex-$(date +%Y%m%d-%H%M%S).log"
+  shell_log="$log_dir/shell-$(date +%Y%m%d-%H%M%S).log"
+  command_file="$log_dir/tmux-commands.txt"
+
+  write_tmux_command_file "$name" "$log_dir" "$command_file"
+
+  tmux new-session -d -s "$name" -n "codex" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:codex" "echo 'Codex 工作区：$name'; echo '项目目录：$PROJECT_DIR'; echo 'Codex 日志：$chat_log'; echo 'tmux 指令文件：$command_file'; echo; script -q -a '$chat_log' -c codex" C-m
+
+  tmux split-window -h -t "$name:codex" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:codex.1" "echo '右侧面板：git / test / shell'; echo '目录：$PROJECT_DIR'; echo '完整终端录像：script -a $shell_log'; echo; bash" C-m
+
+  tmux new-window -t "$name" -n "server" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:server" "echo '服务窗口'; echo '普通命令保存输出：命令 2>&1 | tee -a $log_dir/server.log'; echo; bash" C-m
+
+  tmux new-window -t "$name" -n "logs" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:logs" "echo '日志目录：$log_dir'; echo; ls -lah '$log_dir'; echo; echo '正在查看 Codex 日志：$chat_log'; echo; tail -f '$chat_log'" C-m
+
+  tmux new-window -t "$name" -n "help" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:help" "cat '$command_file'; bash" C-m
+
+  tmux select-window -t "$name:codex"
+  tmux select-pane -t "$name:codex.0"
+  ensure_tmux_conf
+  attach_or_switch "$name"
+}
+
+create_dev_workspace() {
+  read -rp "请输入会话名 [默认: dev]: " name
+  name="${name:-dev}"
+
+  if ! ask_project_dir "$HOME"; then
+    pause
+    return
+  fi
+
+  if tmux has-session -t "$name" 2>/dev/null; then
+    echo "会话已存在：$name"
+    read -rp "是否直接进入？[Y/n]: " answer
+    case "$answer" in
+      n|N) return ;;
+      *) attach_or_switch "$name" ;;
+    esac
+    return
+  fi
+
+  local log_dir command_file
+  log_dir="$(session_log_dir "$name")"
+  mkdir -p "$log_dir"
+  command_file="$log_dir/tmux-commands.txt"
+  write_tmux_command_file "$name" "$log_dir" "$command_file"
+
+  tmux new-session -d -s "$name" -n "editor" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:editor" "echo '主窗口：编辑 / 命令'; echo '项目目录：$PROJECT_DIR'; echo '日志目录：$log_dir'; bash" C-m
+
+  tmux split-window -h -t "$name:editor" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:editor.1" "echo '右侧：测试 / git'; bash" C-m
+
+  tmux new-window -t "$name" -n "server" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:server" "echo '服务窗口'; echo '记录服务输出示例：npm run dev 2>&1 | tee -a $log_dir/server.log'; bash" C-m
+
+  tmux new-window -t "$name" -n "logs" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:logs" "echo '日志目录：$log_dir'; ls -lah '$log_dir'; bash" C-m
+
+  tmux new-window -t "$name" -n "help" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:help" "cat '$command_file'; bash" C-m
+
+  tmux select-window -t "$name:editor"
+  tmux select-pane -t "$name:editor.0"
+  ensure_tmux_conf
+  attach_or_switch "$name"
+}
+
+kill_session() {
+  if choose_session; then
+    read -rp "确认删除会话 $SELECTED_SESSION？[y/N]: " answer
+    case "$answer" in
+      y|Y)
+        tmux kill-session -t "$SELECTED_SESSION"
+        echo "已删除：$SELECTED_SESSION"
+        ;;
+      *)
+        echo "已取消。"
+        ;;
+    esac
+  fi
+  pause
+}
+
+rename_session() {
+  if choose_session; then
+    read -rp "请输入新名称: " new_name
+    if [ -z "$new_name" ]; then
+      echo "名称不能为空。"
+    else
+      tmux rename-session -t "$SELECTED_SESSION" "$new_name"
+      echo "已重命名：$SELECTED_SESSION -> $new_name"
+    fi
+  fi
+  pause
+}
+
+open_log_dir() {
+  echo
+  echo "日志根目录：$BASE_LOG_DIR"
+  ls -lah "$BASE_LOG_DIR"
+  echo
+  read -rp "是否用 Windows 文件管理器打开？[y/N]: " answer
+  case "$answer" in
+    y|Y)
+      if command -v explorer.exe >/dev/null 2>&1; then
+        explorer.exe "$(wslpath -w "$BASE_LOG_DIR")"
+      else
+        echo "当前环境找不到 explorer.exe"
+      fi
+      ;;
+  esac
+  pause
+}
+
+edit_script() {
+  ${EDITOR:-nano} "$SCRIPT_PATH"
+  chmod +x "$SCRIPT_PATH" 2>/dev/null || true
+  echo "脚本已编辑：$SCRIPT_PATH"
+  echo "重新运行 tmux-manager 即可使用新版本。"
+  pause
+}
+
+reload_tool() {
+  exec "$SCRIPT_PATH"
+}
+
+show_status() {
+  echo
+  echo "tmux-manager version: $VERSION"
+  echo "脚本路径：$SCRIPT_PATH"
+  echo "日志目录：$BASE_LOG_DIR"
+  echo "当前目录：$(pwd)"
+  echo "当前用户：$(whoami)"
+  echo "tmux：$(command -v tmux || echo '未安装')"
+  echo "codex：$(command -v codex || echo '未安装/不在 PATH')"
+  echo "是否在 tmux 内：$([ -n "${TMUX:-}" ] && echo 是 || echo 否)"
+  echo
+  list_sessions
+  pause
+}
+
+show_help() {
+  cat <<EOF
+
+tmux-manager v$VERSION
+
+编辑本工具脚本：
+  nano ~/.local/bin/tmux-manager
+
+重新运行本工具：
+  tmux-manager
+
+常用 tmux 快捷键：
+  Ctrl + B, D       分离当前会话，不关闭任务
+  Ctrl + B, C       新建窗口
+  Ctrl + B, N       下一个窗口
+  Ctrl + B, P       上一个窗口
+  Ctrl + B, 0-9     切换到指定窗口
+  Ctrl + B, %       左右分屏
+  Ctrl + B, "       上下分屏
+  Ctrl + B, 方向键  切换面板
+  Ctrl + B, S       在 tmux 内选择会话
+  Ctrl + B, [       查看历史输出 / 复制模式
+  Ctrl + B, ?       查看全部快捷键
+
+路径规则：
+  WSL 推荐路径：
+    /home/jason/camera_ws/src
+
+  不推荐直接输入 Windows 网络路径：
+    \\wsl.localhost\Ubuntu-20.04\home\jason\camera_ws\src
+
+日志建议：
+  Codex CLI：
+    script -q -a ~/tmux-logs/codex/codex.log -c codex
+
+  普通命令：
+    npm run dev 2>&1 | tee -a ~/tmux-logs/dev/server.log
+
+注意：
+  - 关闭终端不会清除 tmux 会话
+  - 重启电脑 / wsl --shutdown 会清除 tmux 会话
+  - Codex CLI 不适合直接用 tee，因为它要求 stdout 是终端
+  - Codex 建议用 script 保存日志
+  - 普通命令可以用 tee 保存输出
+
+EOF
+  pause
+}
+
+main_menu() {
+  while true; do
+    clear
+    echo "======================================"
+    echo "     tmux-manager 自动化工具 v$VERSION"
+    echo "======================================"
+    echo "日志目录：$BASE_LOG_DIR"
+    echo
+    echo "  1) 查看所有会话"
+    echo "  2) 进入/切换已有会话"
+    echo "  3) 创建普通会话"
+    echo "  4) 创建 Codex 工作区（script 保存日志）"
+    echo "  5) 创建通用开发工作区"
+    echo "  6) 重命名会话"
+    echo "  7) 删除会话"
+    echo "  8) 打开/查看日志目录"
+    echo "  9) 查看 tmux 指令帮助"
+    echo " 10) 编辑 tmux-manager 脚本"
+    echo " 11) 重新加载 tmux-manager"
+    echo " 12) 查看工具状态"
+    echo "  0) 退出"
+    echo
+    read -rp "请选择: " choice
+
+    case "$choice" in
+      1) list_sessions; pause ;;
+      2) attach_session ;;
+      3) create_simple_session ;;
+      4) create_codex_workspace ;;
+      5) create_dev_workspace ;;
+      6) rename_session ;;
+      7) kill_session ;;
+      8) open_log_dir ;;
+      9) show_help ;;
+      10) edit_script ;;
+      11) reload_tool ;;
+      12) show_status ;;
+      0) exit 0 ;;
+      *) echo "无效选择。"; pause ;;
+    esac
+  done
+}
+
+check_tmux
+ensure_tmux_conf
+main_menu
