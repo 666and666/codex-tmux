@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tmux-manager: WSL + tmux + Codex 高级自动化管理工具
-# Version: 2.2.0
+# Version: 2.4.0
 #
 # 推荐安装路径：
 #   mkdir -p ~/.local/bin
@@ -20,7 +20,7 @@ set -euo pipefail
 #   nano ~/.bashrc
 #   删除：if [[ -z "$TMUX" && -t 1 ]]; then tmux-manager; fi
 
-VERSION="2.2.0"
+VERSION="2.4.0"
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 DEFAULT_SESSION="codex"
 BASE_LOG_DIR="$HOME/tmux-logs"
@@ -483,19 +483,137 @@ rename_session() {
 
 open_log_dir() {
   echo
-  echo "日志根目录：$BASE_LOG_DIR"
-  ls -lah "$BASE_LOG_DIR"
+
+  mapfile -t dirs < <(find "$BASE_LOG_DIR" -mindepth 1 -maxdepth 1 -type d | sort)
+
+  if [ "${#dirs[@]}" -eq 0 ]; then
+    echo "没有日志目录。"
+    pause
+    return
+  fi
+
+  echo "请选择日志目录："
   echo
-  read -rp "是否用 Windows 文件管理器打开？[y/N]: " answer
-  case "$answer" in
-    y|Y)
+
+  local i=1
+  for d in "${dirs[@]}"; do
+    local name size mtime
+    name="$(basename "$d")"
+    size="$(du -sh "$d" 2>/dev/null | awk '{print $1}')"
+    mtime="$(date -r "$d" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')"
+
+    echo "  $i) $name"
+    echo "     时间：$mtime    大小：$size"
+    i=$((i + 1))
+  done
+
+  echo
+  read -rp "输入序号 [默认: 1，q 取消]: " choice
+  choice="${choice:-1}"
+
+  if [[ "$choice" == "q" || "$choice" == "Q" ]]; then
+    echo "已取消。"
+    pause
+    return
+  fi
+
+  if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+    echo "输入无效。"
+    pause
+    return
+  fi
+
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#dirs[@]}" ]; then
+    echo "序号不存在。"
+    pause
+    return
+  fi
+
+  local target_dir
+  target_dir="${dirs[$((choice - 1))]}"
+
+  echo
+  echo "已选择：$target_dir"
+  echo
+  echo "  1) 查看目录文件列表"
+  echo "  2) 选择文件查看"
+  echo "  3) 用 Windows 文件管理器打开"
+  echo "  4) 复制 Windows 路径"
+  echo
+
+  read -rp "请选择 [默认: 1]: " action
+  action="${action:-1}"
+
+  case "$action" in
+    1)
+      ls -lah "$target_dir"
+      ;;
+    2)
+      mapfile -t files < <(find "$target_dir" -maxdepth 1 -type f | sort -r)
+
+      if [ "${#files[@]}" -eq 0 ]; then
+        echo "目录中没有文件。"
+        pause
+        return
+      fi
+
+      echo
+      echo "请选择文件："
+      echo
+
+      local j=1
+      for f in "${files[@]}"; do
+        local fsize fmtime
+        fsize="$(du -h "$f" 2>/dev/null | awk '{print $1}')"
+        fmtime="$(date -r "$f" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')"
+        echo "  $j) $(basename "$f")"
+        echo "     时间：$fmtime    大小：$fsize"
+        j=$((j + 1))
+      done
+
+      echo
+      read -rp "输入序号 [默认: 1，q 取消]: " file_choice
+      file_choice="${file_choice:-1}"
+
+      if [[ "$file_choice" == "q" || "$file_choice" == "Q" ]]; then
+        echo "已取消。"
+        pause
+        return
+      fi
+
+      if ! [[ "$file_choice" =~ ^[0-9]+$ ]]; then
+        echo "输入无效。"
+        pause
+        return
+      fi
+
+      if [ "$file_choice" -lt 1 ] || [ "$file_choice" -gt "${#files[@]}" ]; then
+        echo "序号不存在。"
+        pause
+        return
+      fi
+
+      less "${files[$((file_choice - 1))]}" || cat "${files[$((file_choice - 1))]}"
+      ;;
+    3)
       if command -v explorer.exe >/dev/null 2>&1; then
-        explorer.exe "$(wslpath -w "$BASE_LOG_DIR")"
+        explorer.exe "$(wslpath -w "$target_dir")"
       else
         echo "当前环境找不到 explorer.exe"
       fi
       ;;
+    4)
+      if command -v wslpath >/dev/null 2>&1; then
+        echo "$(wslpath -w "$target_dir")"
+      else
+        echo "$target_dir"
+      fi
+      ;;
+    *)
+      echo "无效选择。"
+      ;;
   esac
+
   pause
 }
 
@@ -627,20 +745,52 @@ repair_current_codex_window() {
 
 manual_resume_prompt() {
   echo
-  echo "现有日志目录："
-  find "$BASE_LOG_DIR" -maxdepth 2 -type f -name 'codex-*.log' 2>/dev/null | sort -r | head -n 30
-  echo
+  mapfile -t logs < <(find "$BASE_LOG_DIR" -maxdepth 2 -type f -name 'codex-*.log' 2>/dev/null | sort -r)
 
-  read -rp "请输入历史 Codex 日志完整路径: " old_log
-  old_log="$(normalize_path "$old_log")"
-
-  if [ ! -f "$old_log" ]; then
-    echo "日志文件不存在：$old_log"
+  if [ "${#logs[@]}" -eq 0 ]; then
+    echo "没有找到历史 Codex 日志。"
     pause
     return
   fi
 
-  local out_dir out_file
+  echo "请选择要生成恢复提示的 Codex 日志："
+  echo
+
+  local i=1
+  for f in "${logs[@]}"; do
+    local size mtime rel
+    size="$(du -h "$f" 2>/dev/null | awk '{print $1}')"
+    mtime="$(date -r "$f" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')"
+    rel="${f#$BASE_LOG_DIR/}"
+    echo "  $i) $rel"
+    echo "     时间：$mtime    大小：$size"
+    i=$((i + 1))
+  done
+
+  echo
+  read -rp "输入序号 [默认: 1，q 取消]: " choice
+  choice="${choice:-1}"
+
+  if [[ "$choice" == "q" || "$choice" == "Q" ]]; then
+    echo "已取消。"
+    pause
+    return
+  fi
+
+  if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+    echo "输入无效。"
+    pause
+    return
+  fi
+
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#logs[@]}" ]; then
+    echo "序号不存在。"
+    pause
+    return
+  fi
+
+  local old_log out_dir out_file
+  old_log="${logs[$((choice - 1))]}"
   out_dir="$(dirname "$old_log")"
   out_file="$out_dir/resume-prompt-$(date +%Y%m%d-%H%M%S).txt"
   make_resume_prompt "$old_log" "$out_file" 260
@@ -650,6 +800,14 @@ manual_resume_prompt() {
   echo
   echo "查看："
   echo "  cat '$out_file'"
+  echo
+  read -rp "是否现在查看恢复提示？[y/N]: " view_answer
+  case "$view_answer" in
+    y|Y)
+      less "$out_file" || cat "$out_file"
+      ;;
+  esac
+
   echo
   echo "复制该文件内容，粘贴到新的 Codex 对话即可继续上下文。"
   pause
