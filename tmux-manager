@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tmux-manager: WSL + tmux + Codex 高级自动化管理工具
-# Version: 2.0.0
+# Version: 2.4.0
 #
 # 推荐安装路径：
 #   mkdir -p ~/.local/bin
@@ -20,7 +20,7 @@ set -euo pipefail
 #   nano ~/.bashrc
 #   删除：if [[ -z "$TMUX" && -t 1 ]]; then tmux-manager; fi
 
-VERSION="2.0.0"
+VERSION="2.4.0"
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 DEFAULT_SESSION="codex"
 BASE_LOG_DIR="$HOME/tmux-logs"
@@ -206,6 +206,57 @@ create_simple_session() {
   attach_or_switch "$name"
 }
 
+select_previous_codex_log() {
+  local log_dir="$1"
+
+  mapfile -t logs < <(find "$log_dir" -maxdepth 1 -type f -name 'codex-*.log' 2>/dev/null | sort -r)
+
+  if [ "${#logs[@]}" -eq 0 ]; then
+    return 1
+  fi
+
+  echo
+  echo "检测到历史 Codex 日志："
+  local i=1
+  for f in "${logs[@]}"; do
+    echo "  $i) $(basename "$f")"
+    i=$((i + 1))
+  done
+
+  echo
+  read -rp "选择要恢复/查看的日志序号 [默认: 1]: " choice
+  choice="${choice:-1}"
+
+  if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+    echo "输入无效。"
+    return 1
+  fi
+
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#logs[@]}" ]; then
+    echo "序号不存在。"
+    return 1
+  fi
+
+  PREVIOUS_CODEX_LOG="${logs[$((choice - 1))]}"
+  return 0
+}
+
+make_resume_prompt() {
+  local old_log="$1"
+  local output_file="$2"
+  local lines="${3:-220}"
+
+  {
+    echo "请基于以下历史 Codex 对话日志继续工作。"
+    echo "先阅读日志内容，提炼当前项目背景、已经做过的修改、遇到的问题、下一步目标。"
+    echo "然后继续协助我，不要重复已经完成的步骤。"
+    echo
+    echo "--- 历史日志开始，来自：$old_log ---"
+    tail -n "$lines" "$old_log" || true
+    echo "--- 历史日志结束 ---"
+  } > "$output_file"
+}
+
 write_tmux_command_file() {
   local session_name="$1"
   local log_dir="$2"
@@ -286,9 +337,39 @@ create_codex_workspace() {
     return
   fi
 
-  local log_dir chat_log shell_log command_file
+  local log_dir chat_log shell_log command_file resume_prompt previous_log
   log_dir="$(session_log_dir "$name")"
   mkdir -p "$log_dir"
+
+  previous_log=""
+  resume_prompt=""
+  if select_previous_codex_log "$log_dir"; then
+    echo
+    echo "请选择启动方式："
+    echo "  1) 新 Codex 会话"
+    echo "  2) 查看旧日志后进入新会话"
+    echo "  3) 生成恢复提示文件，并在 help 窗口展示，进入新会话"
+    echo
+    read -rp "请选择 [默认: 3]: " resume_choice
+    resume_choice="${resume_choice:-3}"
+
+    case "$resume_choice" in
+      2)
+        less "$PREVIOUS_CODEX_LOG" || true
+        previous_log="$PREVIOUS_CODEX_LOG"
+        ;;
+      3)
+        previous_log="$PREVIOUS_CODEX_LOG"
+        resume_prompt="$log_dir/resume-prompt-$(date +%Y%m%d-%H%M%S).txt"
+        make_resume_prompt "$previous_log" "$resume_prompt" 260
+        echo "已生成恢复提示文件：$resume_prompt"
+        ;;
+      *)
+        previous_log=""
+        ;;
+    esac
+  fi
+
   chat_log="$log_dir/codex-$(date +%Y%m%d-%H%M%S).log"
   shell_log="$log_dir/shell-$(date +%Y%m%d-%H%M%S).log"
   command_file="$log_dir/tmux-commands.txt"
@@ -296,7 +377,12 @@ create_codex_workspace() {
   write_tmux_command_file "$name" "$log_dir" "$command_file"
 
   tmux new-session -d -s "$name" -n "codex" -c "$PROJECT_DIR"
-  tmux send-keys -t "$name:codex" "echo 'Codex 工作区：$name'; echo '项目目录：$PROJECT_DIR'; echo 'Codex 日志：$chat_log'; echo 'tmux 指令文件：$command_file'; echo; script -q -a '$chat_log' -c codex" C-m
+
+  if [ -n "$resume_prompt" ]; then
+    tmux send-keys -t "$name:codex" "echo 'Codex 工作区：$name'; echo '项目目录：$PROJECT_DIR'; echo 'Codex 日志：$chat_log'; echo '恢复提示文件：$resume_prompt'; echo '进入 Codex 后可复制该文件内容继续上下文：'; echo '  cat $resume_prompt'; echo; script -q -a '$chat_log' -c codex" C-m
+  else
+    tmux send-keys -t "$name:codex" "echo 'Codex 工作区：$name'; echo '项目目录：$PROJECT_DIR'; echo 'Codex 日志：$chat_log'; echo 'tmux 指令文件：$command_file'; echo; script -q -a '$chat_log' -c codex" C-m
+  fi
 
   tmux split-window -h -t "$name:codex" -c "$PROJECT_DIR"
   tmux send-keys -t "$name:codex.1" "echo '右侧面板：git / test / shell'; echo '目录：$PROJECT_DIR'; echo '完整终端录像：script -a $shell_log'; echo; bash" C-m
@@ -308,7 +394,11 @@ create_codex_workspace() {
   tmux send-keys -t "$name:logs" "echo '日志目录：$log_dir'; echo; ls -lah '$log_dir'; echo; echo '正在查看 Codex 日志：$chat_log'; echo; tail -f '$chat_log'" C-m
 
   tmux new-window -t "$name" -n "help" -c "$PROJECT_DIR"
-  tmux send-keys -t "$name:help" "cat '$command_file'; bash" C-m
+  if [ -n "$resume_prompt" ]; then
+    tmux send-keys -t "$name:help" "echo '===== tmux 指令 ====='; cat '$command_file'; echo; echo '===== Codex 恢复提示 ====='; cat '$resume_prompt'; echo; echo '提示：复制上面恢复提示内容，粘贴到 Codex 窗口即可继续上下文。'; bash" C-m
+  else
+    tmux send-keys -t "$name:help" "cat '$command_file'; bash" C-m
+  fi
 
   tmux select-window -t "$name:codex"
   tmux select-pane -t "$name:codex.0"
@@ -393,19 +483,137 @@ rename_session() {
 
 open_log_dir() {
   echo
-  echo "日志根目录：$BASE_LOG_DIR"
-  ls -lah "$BASE_LOG_DIR"
+
+  mapfile -t dirs < <(find "$BASE_LOG_DIR" -mindepth 1 -maxdepth 1 -type d | sort)
+
+  if [ "${#dirs[@]}" -eq 0 ]; then
+    echo "没有日志目录。"
+    pause
+    return
+  fi
+
+  echo "请选择日志目录："
   echo
-  read -rp "是否用 Windows 文件管理器打开？[y/N]: " answer
-  case "$answer" in
-    y|Y)
+
+  local i=1
+  for d in "${dirs[@]}"; do
+    local name size mtime
+    name="$(basename "$d")"
+    size="$(du -sh "$d" 2>/dev/null | awk '{print $1}')"
+    mtime="$(date -r "$d" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')"
+
+    echo "  $i) $name"
+    echo "     时间：$mtime    大小：$size"
+    i=$((i + 1))
+  done
+
+  echo
+  read -rp "输入序号 [默认: 1，q 取消]: " choice
+  choice="${choice:-1}"
+
+  if [[ "$choice" == "q" || "$choice" == "Q" ]]; then
+    echo "已取消。"
+    pause
+    return
+  fi
+
+  if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+    echo "输入无效。"
+    pause
+    return
+  fi
+
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#dirs[@]}" ]; then
+    echo "序号不存在。"
+    pause
+    return
+  fi
+
+  local target_dir
+  target_dir="${dirs[$((choice - 1))]}"
+
+  echo
+  echo "已选择：$target_dir"
+  echo
+  echo "  1) 查看目录文件列表"
+  echo "  2) 选择文件查看"
+  echo "  3) 用 Windows 文件管理器打开"
+  echo "  4) 复制 Windows 路径"
+  echo
+
+  read -rp "请选择 [默认: 1]: " action
+  action="${action:-1}"
+
+  case "$action" in
+    1)
+      ls -lah "$target_dir"
+      ;;
+    2)
+      mapfile -t files < <(find "$target_dir" -maxdepth 1 -type f | sort -r)
+
+      if [ "${#files[@]}" -eq 0 ]; then
+        echo "目录中没有文件。"
+        pause
+        return
+      fi
+
+      echo
+      echo "请选择文件："
+      echo
+
+      local j=1
+      for f in "${files[@]}"; do
+        local fsize fmtime
+        fsize="$(du -h "$f" 2>/dev/null | awk '{print $1}')"
+        fmtime="$(date -r "$f" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')"
+        echo "  $j) $(basename "$f")"
+        echo "     时间：$fmtime    大小：$fsize"
+        j=$((j + 1))
+      done
+
+      echo
+      read -rp "输入序号 [默认: 1，q 取消]: " file_choice
+      file_choice="${file_choice:-1}"
+
+      if [[ "$file_choice" == "q" || "$file_choice" == "Q" ]]; then
+        echo "已取消。"
+        pause
+        return
+      fi
+
+      if ! [[ "$file_choice" =~ ^[0-9]+$ ]]; then
+        echo "输入无效。"
+        pause
+        return
+      fi
+
+      if [ "$file_choice" -lt 1 ] || [ "$file_choice" -gt "${#files[@]}" ]; then
+        echo "序号不存在。"
+        pause
+        return
+      fi
+
+      less "${files[$((file_choice - 1))]}" || cat "${files[$((file_choice - 1))]}"
+      ;;
+    3)
       if command -v explorer.exe >/dev/null 2>&1; then
-        explorer.exe "$(wslpath -w "$BASE_LOG_DIR")"
+        explorer.exe "$(wslpath -w "$target_dir")"
       else
         echo "当前环境找不到 explorer.exe"
       fi
       ;;
+    4)
+      if command -v wslpath >/dev/null 2>&1; then
+        echo "$(wslpath -w "$target_dir")"
+      else
+        echo "$target_dir"
+      fi
+      ;;
+    *)
+      echo "无效选择。"
+      ;;
   esac
+
   pause
 }
 
@@ -419,6 +627,190 @@ edit_script() {
 
 reload_tool() {
   exec "$SCRIPT_PATH"
+}
+
+has_window() {
+  local session_name="$1"
+  local window_name="$2"
+  tmux list-windows -t "$session_name" -F '#W' 2>/dev/null | grep -qx "$window_name"
+}
+
+restore_codex_layout() {
+  if ! choose_session; then
+    pause
+    return
+  fi
+
+  local name="$SELECTED_SESSION"
+  local default_dir="$HOME"
+  local current_path
+  current_path="$(tmux display-message -p -t "$name" '#{pane_current_path}' 2>/dev/null || echo "$HOME")"
+
+  echo
+  echo "准备恢复会话布局：$name"
+  echo "当前检测到路径：$current_path"
+
+  if ! ask_project_dir "$current_path"; then
+    pause
+    return
+  fi
+
+  local log_dir chat_log shell_log command_file resume_prompt
+  log_dir="$(session_log_dir "$name")"
+  mkdir -p "$log_dir"
+  chat_log="$log_dir/codex-restore-$(date +%Y%m%d-%H%M%S).log"
+  shell_log="$log_dir/shell-restore-$(date +%Y%m%d-%H%M%S).log"
+  command_file="$log_dir/tmux-commands.txt"
+  resume_prompt=""
+
+  write_tmux_command_file "$name" "$log_dir" "$command_file"
+
+  if ! has_window "$name" "codex"; then
+    tmux new-window -t "$name" -n "codex" -c "$PROJECT_DIR"
+    tmux send-keys -t "$name:codex" "echo '已恢复 Codex 窗口'; echo '项目目录：$PROJECT_DIR'; echo 'Codex 日志：$chat_log'; echo; script -q -a '$chat_log' -c codex" C-m
+    tmux split-window -h -t "$name:codex" -c "$PROJECT_DIR"
+    tmux send-keys -t "$name:codex.1" "echo '右侧面板：git / test / shell'; echo '目录：$PROJECT_DIR'; echo '完整终端录像：script -a $shell_log'; echo; bash" C-m
+  else
+    echo "codex 窗口已存在，跳过。"
+  fi
+
+  if ! has_window "$name" "server"; then
+    tmux new-window -t "$name" -n "server" -c "$PROJECT_DIR"
+    tmux send-keys -t "$name:server" "echo '已恢复 server 窗口'; echo '普通命令保存输出：命令 2>&1 | tee -a $log_dir/server.log'; echo; bash" C-m
+  else
+    echo "server 窗口已存在，跳过。"
+  fi
+
+  if ! has_window "$name" "logs"; then
+    tmux new-window -t "$name" -n "logs" -c "$PROJECT_DIR"
+    tmux send-keys -t "$name:logs" "echo '已恢复 logs 窗口'; echo '日志目录：$log_dir'; echo; ls -lah '$log_dir'; echo; tail -f '$chat_log'" C-m
+  else
+    echo "logs 窗口已存在，跳过。"
+  fi
+
+  if ! has_window "$name" "help"; then
+    tmux new-window -t "$name" -n "help" -c "$PROJECT_DIR"
+    tmux send-keys -t "$name:help" "cat '$command_file'; bash" C-m
+  else
+    echo "help 窗口已存在，跳过。"
+  fi
+
+  tmux select-window -t "$name:codex" 2>/dev/null || true
+  ensure_tmux_conf
+  attach_or_switch "$name"
+}
+
+repair_current_codex_window() {
+  local name
+  if [ -n "${TMUX:-}" ]; then
+    name="$(tmux display-message -p '#S')"
+  else
+    if ! choose_session; then
+      pause
+      return
+    fi
+    name="$SELECTED_SESSION"
+  fi
+
+  local current_path log_dir chat_log shell_log
+  current_path="$(tmux display-message -p -t "$name" '#{pane_current_path}' 2>/dev/null || echo "$HOME")"
+
+  echo
+  echo "准备修复 codex 窗口分屏：$name"
+  echo "当前路径：$current_path"
+
+  if ! ask_project_dir "$current_path"; then
+    pause
+    return
+  fi
+
+  log_dir="$(session_log_dir "$name")"
+  mkdir -p "$log_dir"
+  chat_log="$log_dir/codex-pane-restore-$(date +%Y%m%d-%H%M%S).log"
+  shell_log="$log_dir/shell-pane-restore-$(date +%Y%m%d-%H%M%S).log"
+
+  if ! has_window "$name" "codex"; then
+    tmux new-window -t "$name" -n "codex" -c "$PROJECT_DIR"
+  else
+    tmux select-window -t "$name:codex"
+  fi
+
+  tmux send-keys -t "$name:codex.0" "cd '$PROJECT_DIR'; echo 'Codex 日志：$chat_log'; script -q -a '$chat_log' -c codex" C-m
+  tmux split-window -h -t "$name:codex" -c "$PROJECT_DIR"
+  tmux send-keys -t "$name:codex.1" "echo '右侧面板已恢复'; echo '完整终端录像：script -a $shell_log'; bash" C-m
+
+  ensure_tmux_conf
+  attach_or_switch "$name"
+}
+
+manual_resume_prompt() {
+  echo
+  mapfile -t logs < <(find "$BASE_LOG_DIR" -maxdepth 2 -type f -name 'codex-*.log' 2>/dev/null | sort -r)
+
+  if [ "${#logs[@]}" -eq 0 ]; then
+    echo "没有找到历史 Codex 日志。"
+    pause
+    return
+  fi
+
+  echo "请选择要生成恢复提示的 Codex 日志："
+  echo
+
+  local i=1
+  for f in "${logs[@]}"; do
+    local size mtime rel
+    size="$(du -h "$f" 2>/dev/null | awk '{print $1}')"
+    mtime="$(date -r "$f" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')"
+    rel="${f#$BASE_LOG_DIR/}"
+    echo "  $i) $rel"
+    echo "     时间：$mtime    大小：$size"
+    i=$((i + 1))
+  done
+
+  echo
+  read -rp "输入序号 [默认: 1，q 取消]: " choice
+  choice="${choice:-1}"
+
+  if [[ "$choice" == "q" || "$choice" == "Q" ]]; then
+    echo "已取消。"
+    pause
+    return
+  fi
+
+  if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+    echo "输入无效。"
+    pause
+    return
+  fi
+
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#logs[@]}" ]; then
+    echo "序号不存在。"
+    pause
+    return
+  fi
+
+  local old_log out_dir out_file
+  old_log="${logs[$((choice - 1))]}"
+  out_dir="$(dirname "$old_log")"
+  out_file="$out_dir/resume-prompt-$(date +%Y%m%d-%H%M%S).txt"
+  make_resume_prompt "$old_log" "$out_file" 260
+
+  echo
+  echo "已生成恢复提示文件：$out_file"
+  echo
+  echo "查看："
+  echo "  cat '$out_file'"
+  echo
+  read -rp "是否现在查看恢复提示？[y/N]: " view_answer
+  case "$view_answer" in
+    y|Y)
+      less "$out_file" || cat "$out_file"
+      ;;
+  esac
+
+  echo
+  echo "复制该文件内容，粘贴到新的 Codex 对话即可继续上下文。"
+  pause
 }
 
 show_status() {
@@ -505,6 +897,9 @@ main_menu() {
     echo " 10) 编辑 tmux-manager 脚本"
     echo " 11) 重新加载 tmux-manager"
     echo " 12) 查看工具状态"
+    echo " 13) 从历史 Codex 日志生成恢复提示"
+    echo " 14) 自动恢复 Codex 工作区布局"
+    echo " 15) 修复当前/指定会话的 codex 分屏"
     echo "  0) 退出"
     echo
     read -rp "请选择: " choice
@@ -522,6 +917,9 @@ main_menu() {
       10) edit_script ;;
       11) reload_tool ;;
       12) show_status ;;
+      13) manual_resume_prompt ;;
+      14) restore_codex_layout ;;
+      15) repair_current_codex_window ;;
       0) exit 0 ;;
       *) echo "无效选择。"; pause ;;
     esac
